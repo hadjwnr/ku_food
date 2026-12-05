@@ -3,7 +3,8 @@ const $=id=>document.getElementById(id);
 const config=window.FOOD_CONFIG||{};
 const configured=/^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/i.test(config.supabaseUrl||'') && !String(config.supabaseAnonKey||'').startsWith('YOUR_');
 const client=configured && window.supabase ? window.supabase.createClient(config.supabaseUrl,config.supabaseAnonKey) : null;
-let restaurants=[], history=[], mode='random', spinning=false, rotation=0, admin=false;
+let restaurants=[], history=[], mode='random', spinning=false, admin=false;
+let wheelSettled = false;
 let restaurantMenus = [];
 
 const favoritesKey = 'knu-food-favorites-v1';
@@ -68,8 +69,8 @@ const filtered = () => {
     return restaurant.price <= budget;
   });
 };
-function eligible() {
-  let list = filtered();
+function eligible(excludedId) {
+  let list = filtered().filter(restaurant => restaurant.id !== excludedId);
 
   if ($('recommendScope').value === 'favorites') {
     list = list.filter(x => favorites.includes(x.id));
@@ -382,12 +383,37 @@ $('favoritesOnly').setAttribute(
 );
 
 renderRecent();
-drawWheel();
+if (!wheelSettled) drawWheel();
 
 }
-function drawWheel(){if(spinning)return;const list=eligible().slice(0,12),wheel=$('wheel');wheel.style.transform='rotate(0deg)';rotation=0;if(!list.length){wheel.style.background='#e2e8f0';wheel.replaceChildren();return}wheel.style.background=`conic-gradient(${list.map((x,i)=>`${colors[i%colors.length]} ${i*360/list.length}deg ${(i+1)*360/list.length}deg`).join(',')})`;wheel.replaceChildren();list.forEach((x,i)=>{const t=document.createElement('span');t.className='wheel-label';t.style.transform=`rotate(${(i+.5)*360/list.length-90}deg) translate(36px,-50%)`;t.textContent=x.name;wheel.append(t)})}
+function drawWheel(list = eligible().slice(0, 12)) {
+  if (spinning) return;
+
+  wheelSettled = false;
+  $('wheelInfo').textContent = '룰렛을 돌려 오늘의 식당을 정해보세요.';
+  const wheel = $('wheel');
+  wheel.style.transition = 'none';
+  wheel.style.transform = 'rotate(0deg)';
+  wheel.style.background = list.length
+    ? `conic-gradient(${list.map((x, i) => `${colors[i % colors.length]} ${i * 360 / list.length}deg ${(i + 1) * 360 / list.length}deg`).join(',')})`
+    : '#e2e8f0';
+  wheel.replaceChildren();
+
+  list.forEach((restaurant, index) => {
+    const label = document.createElement('span');
+    label.className = 'wheel-label';
+    label.style.transform = `rotate(${(index + .5) * 360 / list.length - 90}deg) translate(36px,-50%)`;
+    label.textContent = restaurant.name;
+    wheel.append(label);
+  });
+
+  // Apply the reset before restoring the spin transition.
+  wheel.getBoundingClientRect();
+  wheel.style.transition = '';
+}
 function show(x, saveHistory = true) {
   const result = $('result');
+  const restoreRerollFocus = document.activeElement?.id === 'reroll';
   result.classList.remove('hidden');
 
   const budget = Number($('budget').value);
@@ -440,12 +466,19 @@ function show(x, saveHistory = true) {
 
     ${menuHtml}
 
+    <div class="result-reroll">
+      <button type="button" id="reroll" class="secondary">🔄 다른 식당 추천받기</button>
+      <p id="rerollStatus" class="note" role="status"></p>
+    </div>
     <a
       href="${safe(restaurantMapUrl(x))}"
       target="_blank"
       rel="noopener noreferrer"
     >🗺️ ${x.map_url && validateMapUrl(x.map_url) ? '지도에서 위치 보기' : '네이버 지도에서 검색'}</a>
   `;
+
+  $('reroll').onclick = () => pick(x.id);
+  if (restoreRerollFocus) $('reroll').focus({ preventScroll: true });
 
   $('resultFavorite').onclick = () => {
     toggleFavorite(x.id);
@@ -476,11 +509,50 @@ function show(x, saveHistory = true) {
     JSON.stringify(history)
   );
 }
-function pick(){if(spinning)return;const list=eligible();if(!list.length){$('result').classList.remove('hidden');$('result').textContent=  $('recommendScope').value === 'favorites'
-    ? '조건에 맞는 즐겨찾기 식당이 없습니다. 식당을 즐겨찾기에 추가하거나 음식 종류·예산을 변경해 주세요.'
-    : '조건에 맞는 식당이 없습니다. 음식 종류·예산을 변경해 주세요.' ;return}if(mode==='random'){show(list[Math.floor(Math.random()*list.length)]);drawWheel();return}const wheelList=list.slice(0,12),idx=Math.floor(Math.random()*wheelList.length),n=wheelList.length;const desired=(360-(idx+.5)*360/n)%360;rotation=1800+((desired+360)%360);spinning=true;$('pick').disabled=true;$('wheel').style.transform=`rotate(${rotation}deg)`;$('wheelInfo').textContent='두근두근...';setTimeout(()=>{show(wheelList[idx]);$('wheelInfo').textContent=`🎉 ${wheelList[idx].name}!`;$('pick').disabled=false;spinning=false;drawWheel()},4100)}
+function pick(excludedId) {
+  if (spinning) return;
+  const list = eligible(excludedId);
+  if (!list.length) {
+    if (excludedId !== undefined) {
+      $('rerollStatus').textContent = '현재 조건에 맞는 다른 식당이 없습니다.';
+      return;
+    }
+    $('result').classList.remove('hidden');
+    $('result').textContent = $('recommendScope').value === 'favorites'
+      ? '조건에 맞는 즐겨찾기 식당이 없습니다. 식당을 즐겨찾기에 추가하거나 음식 종류·예산을 변경해 주세요.'
+      : '조건에 맞는 식당이 없습니다. 음식 종류·예산을 변경해 주세요.';
+    return;
+  }
+
+  if (mode === 'random') {
+    show(list[Math.floor(Math.random() * list.length)]);
+    drawWheel();
+    return;
+  }
+
+  const wheelList = list.slice(0, 12);
+  const index = Math.floor(Math.random() * wheelList.length);
+  const winner = wheelList[index];
+  const rotation = 2160 - (index + .5) * 360 / wheelList.length;
+  drawWheel(wheelList);
+
+  spinning = true;
+  const controls = ['pick', 'randomTab', 'wheelTab', 'category', 'budget', 'recommendScope', 'resetHistory'];
+  controls.forEach(id => { $(id).disabled = true; });
+  const reroll = $('reroll');
+  if (reroll) reroll.setAttribute('aria-disabled', 'true');
+  $('wheel').style.transform = `rotate(${rotation}deg)`;
+  $('wheelInfo').textContent = '두근두근...';
+  setTimeout(() => {
+    spinning = false;
+    wheelSettled = true;
+    show(winner);
+    $('wheelInfo').textContent = `🎉 ${winner.name}!`;
+    controls.forEach(id => { $(id).disabled = false; });
+  }, 4100);
+}
 function setMode(next){if(spinning)return;mode=next;$('randomTab').classList.toggle('active',mode==='random');$('wheelTab').classList.toggle('active',mode==='wheel');$('randomPanel').classList.toggle('hidden',mode!=='random');$('wheelPanel').classList.toggle('hidden',mode!=='wheel');$('pick').textContent=mode==='random'?'🎲 랜덤 추천하기':'🎡 룰렛 돌리기';$('result').classList.add('hidden');drawWheel()}
-$('randomTab').onclick=()=>setMode('random');$('wheelTab').onclick=()=>setMode('wheel');$('pick').onclick=pick;$('category').onchange=drawWheel;$('budget').onchange=drawWheel;
+$('randomTab').onclick=()=>setMode('random');$('wheelTab').onclick=()=>setMode('wheel');$('pick').onclick=()=>pick();$('category').onchange=()=>drawWheel();$('budget').onchange=()=>drawWheel();
 $('resetHistory').onclick=()=>{history=[];localStorage.setItem(historyKey,'[]');drawWheel();$('result').classList.add('hidden')};
 $('login').onclick=async()=>{if(!client)return alert('Supabase 연결 설정을 먼저 완료하세요.');const email=$('email').value.trim(),password=$('password').value;if(!email||!password)return alert('이메일과 비밀번호를 입력하세요.');$('login').disabled=true;const {error}=await client.auth.signInWithPassword({email,password});$('password').value='';$('login').disabled=false;if(error)return alert('로그인 실패: '+error.message);await checkAdmin()};
 /* 관리자 비밀번호 입력 후 Enter로 로그인 */
