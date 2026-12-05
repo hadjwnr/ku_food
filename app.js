@@ -69,13 +69,15 @@ const filtered = () => {
     return restaurant.price <= budget;
   });
 };
+function matchingRestaurants(excludedId) {
+  const favoritesOnly = $('recommendScope').value === 'favorites';
+  return filtered().filter(restaurant =>
+    restaurant.id !== excludedId && (!favoritesOnly || favorites.includes(restaurant.id))
+  );
+}
+
 function eligible(excludedId) {
-  let list = filtered().filter(restaurant => restaurant.id !== excludedId);
-
-  if ($('recommendScope').value === 'favorites') {
-    list = list.filter(x => favorites.includes(x.id));
-  }
-
+  const list = matchingRestaurants(excludedId);
   const fresh = list.filter(x => !history.includes(x.id));
 
   return fresh.length ? fresh : list;
@@ -386,7 +388,7 @@ renderRecent();
 if (!wheelSettled) drawWheel();
 
 }
-function drawWheel(list = eligible().slice(0, 12)) {
+function drawWheel(list = matchingRestaurants()) {
   if (spinning) return;
 
   wheelSettled = false;
@@ -398,8 +400,20 @@ function drawWheel(list = eligible().slice(0, 12)) {
     ? `conic-gradient(${list.map((x, i) => `${colors[i % colors.length]} ${i * 360 / list.length}deg ${(i + 1) * 360 / list.length}deg`).join(',')})`
     : '#e2e8f0';
   wheel.replaceChildren();
+  const candidates = $('wheelCandidates');
+  candidates.replaceChildren();
+  // Keep full names legible when the segments are too narrow for labels.
+  const showCandidateList = list.length > 12;
+  $('wheelCandidatePanel').classList.toggle('hidden', mode !== 'wheel' || !showCandidateList);
 
   list.forEach((restaurant, index) => {
+    if (showCandidateList) {
+      const item = document.createElement('li');
+      item.textContent = restaurant.name;
+      item.style.borderColor = colors[index % colors.length];
+      candidates.append(item);
+      return;
+    }
     const label = document.createElement('span');
     label.className = 'wheel-label';
     label.style.transform = `rotate(${(index + .5) * 360 / list.length - 90}deg) translate(36px,-50%)`;
@@ -511,7 +525,7 @@ function show(x, saveHistory = true) {
 }
 function pick(excludedId) {
   if (spinning) return;
-  const list = eligible(excludedId);
+  const list = mode === 'wheel' ? matchingRestaurants(excludedId) : eligible(excludedId);
   if (!list.length) {
     if (excludedId !== undefined) {
       $('rerollStatus').textContent = '현재 조건에 맞는 다른 식당이 없습니다.';
@@ -530,11 +544,10 @@ function pick(excludedId) {
     return;
   }
 
-  const wheelList = list.slice(0, 12);
-  const index = Math.floor(Math.random() * wheelList.length);
-  const winner = wheelList[index];
-  const rotation = 2160 - (index + .5) * 360 / wheelList.length;
-  drawWheel(wheelList);
+  const index = Math.floor(Math.random() * list.length);
+  const winner = list[index];
+  const rotation = 2160 - (index + .5) * 360 / list.length;
+  drawWheel(list);
 
   spinning = true;
   const controls = ['pick', 'randomTab', 'wheelTab', 'category', 'budget', 'recommendScope', 'resetHistory'];
