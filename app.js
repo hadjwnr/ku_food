@@ -50,6 +50,15 @@ function restaurantMapUrl(restaurant) {
   return validateMapUrl(restaurant.map_url) ||
     `https://map.naver.com/p/search/${encodeURIComponent('경남대학교 ' + restaurant.name)}`;
 }
+
+function restaurantMapLabel(restaurant) {
+  const url = validateMapUrl(restaurant.map_url);
+  if (!url) return '네이버 지도에서 검색';
+  const host = new URL(url).hostname;
+  return host === 'kko.kakao.com' || host.endsWith('.kakao.com')
+    ? '카카오맵에서 식당 보기'
+    : '네이버 지도에서 식당 보기';
+}
 const safe=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 const filtered = () => {
@@ -181,11 +190,35 @@ function periodText(periods) {
   ).join(' · ');
 }
 
+function visitStatus(periods, known, minute) {
+  if (!periods.length) return known ? '오늘 휴무' : '영업시간 정보 없음';
+  let closing = null;
+  for (const [start, end] of periods) {
+    if (closing !== null) {
+      if (start > closing) break;
+      closing = Math.max(closing, end);
+    } else if (minute < start) {
+      return start === periods[0][0]
+        ? `영업 전 · ${clockText(start)} 시작`
+        : `브레이크타임 · ${clockText(start)} 재개`;
+    } else if (minute < end) {
+      closing = end;
+    }
+  }
+  if (closing === null) return '오늘 영업 종료';
+  const when = closing >= 1440 ? `다음 날 ${clockText(closing)}` : clockText(closing);
+  return `${closing - minute <= 30 ? '곧 마감' : '영업 중'} · ${when}까지`;
+}
+
 function hoursMarkup(restaurantId) {
   if (!restaurantHours) return '';
   const schedule = restaurantHours.get(restaurantId);
   const now = seoulTime();
-  const { periods, known, open } = hoursAt(restaurantId, now);
+  const { periods, known } = hoursAt(restaurantId, now);
+  const nextDay = new Date(`${now.today}T00:00:00Z`);
+  nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+  const nextException = schedule?.has(nextDay.toISOString().slice(0, 10));
+  const statusPeriods = nextException ? periods.map(([start, end]) => [start, Math.min(end, 1440)]) : periods;
   const today = periods.length ? periodText(periods) : known ? '휴무' : '정보 없음';
   const weekly = [1, 2, 3, 4, 5, 6, 0].map(day => {
     const hours = schedule?.get(day);
@@ -196,7 +229,8 @@ function hoursMarkup(restaurantId) {
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([key, hours]) => `<li>${safe(key)} · ${hours.length ? periodText(hours) : '휴무'}</li>`).join('');
   return `<details class="restaurant-hours">
-    <summary>🕒 오늘 ${today}${open ? ' · 영업 중' : ''}</summary>
+    <summary>🕒 ${visitStatus(statusPeriods, known, now.minute)}</summary>
+    <p>오늘 ${today}</p>
     <p>주간 영업시간</p><ul>${weekly}</ul>
     ${exceptions ? `<p>공휴일·임시 일정</p><ul>${exceptions}</ul>` : ''}
   </details>`;
@@ -382,7 +416,7 @@ visibleRestaurants.forEach(x => {
           </details>
           <a class="restaurant-map-link" href="${safe(restaurantMapUrl(x))}"
              target="_blank" rel="noopener noreferrer"
-             aria-label="${safe(x.name)} 지도에서 보기">🗺️ 지도 보기</a>
+             aria-label="${safe(x.name)} ${restaurantMapLabel(x)}">🗺️ ${restaurantMapLabel(x)}</a>
         </div>
       </div>
     `;
@@ -602,7 +636,7 @@ function show(x, saveHistory = true) {
       href="${safe(restaurantMapUrl(x))}"
       target="_blank"
       rel="noopener noreferrer"
-    >🗺️ ${x.map_url && validateMapUrl(x.map_url) ? '지도에서 위치 보기' : '네이버 지도에서 검색'}</a>
+    >🗺️ ${restaurantMapLabel(x)}</a>
   `;
 
   $('reroll').onclick = () => pick(x.id);
