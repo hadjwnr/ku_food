@@ -59,6 +59,18 @@ function restaurantMapLabel(restaurant) {
     ? '카카오맵에서 식당 보기'
     : '네이버 지도에서 식당 보기';
 }
+
+const campusWalkLinks = new Map([
+  // 경남대학교 정문 → 미분당 마산점
+  ['75d4f0c2-2d01-41a4-9316-ea46155c549f', 'https://naver.me/5dhLnVFG']
+]);
+
+function campusWalkLink(restaurant) {
+  const url = campusWalkLinks.get(restaurant.id);
+  return url
+    ? `<a class="restaurant-map-link" href="${safe(url)}">🚶 경남대 정문에서 도보 길찾기</a>`
+    : '';
+}
 const safe=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 const filtered = () => {
@@ -417,6 +429,7 @@ visibleRestaurants.forEach(x => {
           <a class="restaurant-map-link" href="${safe(restaurantMapUrl(x))}"
              target="_blank" rel="noopener noreferrer"
              aria-label="${safe(x.name)} ${restaurantMapLabel(x)}">🗺️ ${restaurantMapLabel(x)}</a>
+          ${campusWalkLink(x)}
         </div>
       </div>
     `;
@@ -637,6 +650,7 @@ function show(x, saveHistory = true) {
       target="_blank"
       rel="noopener noreferrer"
     >🗺️ ${restaurantMapLabel(x)}</a>
+    ${campusWalkLink(x)}
   `;
 
   $('reroll').onclick = () => pick(x.id);
