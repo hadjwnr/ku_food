@@ -8,6 +8,7 @@ let wheelSettled = false;
 let restaurantMenus = [];
 let restaurantHours = null;
 const weekdays = ['일', '월', '화', '수', '목', '금', '토'];
+const weeklyGroups = { weekdays: [1, 2, 3, 4, 5], weekend: [6, 0] };
 const seoulClock = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
   hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
@@ -275,11 +276,16 @@ function render() {
 
 const search = $('restaurantSearch').value.trim().toLowerCase();
 const sort = $('restaurantSort').value;
+const missingFilter = $('missingHoursOnly');
+missingFilter.closest('label').classList.toggle('hidden', !admin || !restaurantHours);
+if (!admin || !restaurantHours) missingFilter.checked = false;
+const missingOnly = missingFilter.checked;
 
 const visibleRestaurants = restaurants
   .filter(x =>
     x.name.toLowerCase().includes(search) &&
-    (!favoritesOnly || favorites.includes(x.id))
+    (!favoritesOnly || favorites.includes(x.id)) &&
+    (!missingOnly || !weekdays.some((_, day) => restaurantHours.get(x.id)?.has(day)))
   )
   .sort((a, b) => {
     if (sort === 'priceAsc') {
@@ -308,6 +314,9 @@ if (visibleRestaurants.length === 0) {
   if (restaurants.length === 0) {
     title.textContent = '아직 등록된 식당이 없어요';
     description.textContent = '식당이 등록되면 이곳에 목록이 표시됩니다.';
+  } else if (missingOnly) {
+    title.textContent = '조건에 맞는 영업시간 미등록 식당이 없어요';
+    description.textContent = '주간 일정이 하나도 등록되지 않은 식당만 표시합니다.';
   } else if (search && favoritesOnly) {
     title.textContent = '검색 조건에 맞는 즐겨찾기가 없어요';
     description.textContent = '검색어를 바꾸거나 즐겨찾기 필터를 해제해 보세요.';
@@ -320,7 +329,7 @@ if (visibleRestaurants.length === 0) {
   }
   empty.append(icon, title, description);
 
-  if (search || favoritesOnly) {
+  if (search || favoritesOnly || missingOnly) {
     const reset = document.createElement('button');
     reset.type = 'button';
     reset.className = 'secondary restaurant-empty-reset';
@@ -328,6 +337,7 @@ if (visibleRestaurants.length === 0) {
     reset.onclick = () => {
       $('restaurantSearch').value = '';
       favoritesOnly = false;
+      missingFilter.checked = false;
       render();
       $('restaurantSearch').focus();
     };
@@ -765,6 +775,15 @@ function openHoursEditor(restaurant) {
         <button type="button" id="hoursAdd" class="secondary">+ 시간 구간 추가</button>
         <p class="note">브레이크타임 전후에는 구간을 따로 등록하세요. 종료가 다음 날이면 해당 항목을 선택하세요.</p>
       </div>
+      <div class="editor-field" id="hoursApplyField">
+        <label for="hoursApplyTo">저장할 요일</label>
+        <select id="hoursApplyTo">
+          <option value="single">선택한 요일만</option>
+          <option value="weekdays">평일 전체 (월–금)</option>
+          <option value="weekend">주말 전체 (토–일)</option>
+        </select>
+        <p class="note">예를 들어 월요일 일정을 불러온 뒤 ‘평일 전체’를 선택하면 같은 일정이 월–금에 저장됩니다.</p>
+      </div>
       <p class="note" id="hoursEditStatus" role="status"></p>
       <div class="editor-actions"><button type="submit" class="primary">선택한 일정 저장</button></div>
     </form>
@@ -777,6 +796,7 @@ function openHoursEditor(restaurant) {
   const rows = $('hoursPeriods');
   const add = $('hoursAdd');
   const status = $('hoursEditStatus');
+  const applyTo = $('hoursApplyTo');
   const selectedKey = () => day.value === 'date' ? date.value : Number(day.value);
 
   function addPeriod([start, end] = [660, 1260]) {
@@ -797,6 +817,10 @@ function openHoursEditor(restaurant) {
 
   function updateState() {
     const open = state.value === 'open';
+    const bulkAllowed = day.value !== 'date' && state.value !== 'unknown';
+    $('hoursApplyField').classList.toggle('hidden', !bulkAllowed);
+    applyTo.disabled = !bulkAllowed;
+    if (!bulkAllowed) applyTo.value = 'single';
     $('hoursOpenFields').classList.toggle('hidden', !open);
     if (open && !rows.children.length) addPeriod();
     rows.querySelectorAll('input').forEach(input => { input.disabled = !open; });
@@ -806,6 +830,7 @@ function openHoursEditor(restaurant) {
     const isDate = day.value === 'date';
     $('hoursDateField').classList.toggle('hidden', !isDate);
     date.required = isDate;
+    applyTo.value = 'single';
     const periods = restaurantHours?.get(restaurant.id)?.get(selectedKey());
     rows.replaceChildren();
     add.disabled = false;
@@ -827,6 +852,8 @@ function openHoursEditor(restaurant) {
     const key = selectedKey();
     const keyColumn = typeof key === 'string' ? 'special_date' : 'weekday';
     const unset = state.value === 'unknown';
+    const group = !applyTo.disabled ? weeklyGroups[applyTo.value] : undefined;
+    const keys = group ?? [key];
     const minutes = input => {
       const [hour, minute] = input.value.split(':').map(Number);
       return hour * 60 + minute;
@@ -841,6 +868,9 @@ function openHoursEditor(restaurant) {
       status.textContent = '종료 시각, 다음 날 여부, 시간 구간이 겹치는지 확인해 주세요.';
       return;
     }
+    if (group && !confirm(
+      `${group.map(weekday => weekdays[weekday] + '요일').join(', ')}에 ${periods.length ? periodText(periods) : '휴무'} 일정을 저장할까요? 해당 요일의 기존 일정은 덮어씁니다.`
+    )) return;
     const controls = Array.from(form.elements).filter(control => !control.disabled);
     controls.forEach(control => { control.disabled = true; });
     status.textContent = '저장 중…';
@@ -848,16 +878,16 @@ function openHoursEditor(restaurant) {
       const table = client.from('restaurant_hours');
       const { error } = unset
         ? await table.delete().eq('restaurant_id', restaurant.id).eq(keyColumn, key)
-        : await table.upsert({ restaurant_id: restaurant.id, [keyColumn]: key, periods },
+        : await table.upsert(keys.map(target => ({ restaurant_id: restaurant.id, [keyColumn]: target, periods })),
           { onConflict: `restaurant_id,${keyColumn}` });
       if (error) throw error;
       const schedule = restaurantHours.get(restaurant.id) ?? new Map();
       if (unset) schedule.delete(key);
-      else schedule.set(key, periods);
+      else keys.forEach(target => schedule.set(target, periods));
       restaurantHours.set(restaurant.id, schedule);
       render();
       if (!spinning) drawWheel();
-      status.textContent = '저장했습니다.';
+      status.textContent = group ? `${group.length}개 요일에 저장했습니다.` : '저장했습니다.';
     } catch (error) {
       status.textContent = `저장 실패: ${error.message}`;
     } finally {
@@ -1124,6 +1154,7 @@ $('favoritesOnly').onclick = () => {
   favoritesOnly = !favoritesOnly;
   render();
 };
+$('missingHoursOnly').onchange = render;
 
 $('clearRecent').onclick = () => {
   if (!confirm('최근 추천 기록을 모두 삭제할까요?')) return;
