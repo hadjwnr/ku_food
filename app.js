@@ -6,6 +6,12 @@ const client=configured && window.supabase ? window.supabase.createClient(config
 let restaurants=[], history=[], mode='random', spinning=false, admin=false;
 let wheelSettled = false;
 let restaurantMenus = [];
+let restaurantHours = null;
+const weekdays = ['일', '월', '화', '수', '목', '금', '토'];
+const seoulClock = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+});
 
 const favoritesKey = 'knu-food-favorites-v1';
 const recentKey = 'knu-food-recent-v1';
@@ -71,8 +77,10 @@ const filtered = () => {
 };
 function matchingRestaurants(excludedId) {
   const favoritesOnly = $('recommendScope').value === 'favorites';
+  const now = $('openOnly').checked ? seoulTime() : null;
   return filtered().filter(restaurant =>
-    restaurant.id !== excludedId && (!favoritesOnly || favorites.includes(restaurant.id))
+    restaurant.id !== excludedId && (!favoritesOnly || favorites.includes(restaurant.id)) &&
+    (!now || hoursAt(restaurant.id, now).open)
   );
 }
 
@@ -104,8 +112,93 @@ async function load() {
 
   restaurants = data || [];
 
-  await loadMenus();
+  await Promise.all([loadMenus(), loadHours()]);
   render();
+}
+
+async function loadHours() {
+  const schedules = new Map();
+  const pageSize = 100;
+  for (let offset = 0; ; offset += pageSize) {
+    const { data, error } = await client.from('restaurant_hours')
+      .select('restaurant_id,weekday,special_date,periods').order('id')
+      .range(offset, offset + pageSize - 1);
+    if (error) {
+      restaurantHours = null;
+      $('openOnly').checked = false;
+      $('openOnly').disabled = true;
+      $('hoursStatus').textContent = '영업시간 정보를 불러올 수 없습니다.';
+      return;
+    }
+    for (const row of data) {
+      if (!schedules.has(row.restaurant_id)) schedules.set(row.restaurant_id, new Map());
+      schedules.get(row.restaurant_id).set(row.special_date ?? row.weekday, row.periods);
+    }
+    if (data.length < pageSize) break;
+  }
+  restaurantHours = schedules;
+  $('openOnly').disabled = false;
+  $('hoursStatus').textContent = '';
+}
+
+function seoulTime(date = new Date()) {
+  const parts = Object.fromEntries(seoulClock.formatToParts(date).map(part => [part.type, part.value]));
+  const today = `${parts.year}-${parts.month}-${parts.day}`;
+  const calendar = new Date(`${today}T00:00:00Z`);
+  const weekday = calendar.getUTCDay();
+  calendar.setUTCDate(calendar.getUTCDate() - 1);
+  return {
+    today, weekday, yesterday: calendar.toISOString().slice(0, 10),
+    minute: Number(parts.hour) * 60 + Number(parts.minute)
+  };
+}
+
+function hoursAt(restaurantId, now) {
+  const schedule = restaurantHours?.get(restaurantId);
+  const exception = schedule?.get(now.today);
+  const today = exception ?? schedule?.get(now.weekday);
+  const yesterday = schedule?.get(now.yesterday) ?? schedule?.get((now.weekday + 6) % 7);
+  const carry = exception === undefined
+    ? (yesterday ?? []).filter(([, end]) => end > 1440).map(([, end]) => [0, end - 1440])
+    : [];
+  const periods = [...carry, ...(today ?? [])];
+  return {
+    periods,
+    known: today !== undefined || carry.length > 0,
+    open: periods.some(([start, end]) => now.minute >= start && now.minute < end)
+  };
+}
+
+function clockText(minutes) {
+  const hours = String(Math.floor(minutes / 60) % 24).padStart(2, '0');
+  return `${hours}:${String(minutes % 60).padStart(2, '0')}`;
+}
+
+function periodText(periods) {
+  return periods.map(([start, end]) =>
+    `${clockText(start)}–${end >= 1440 ? '다음 날 ' : ''}${clockText(end)}`
+  ).join(' · ');
+}
+
+function hoursMarkup(restaurantId) {
+  if (!restaurantHours) return '';
+  const schedule = restaurantHours.get(restaurantId);
+  const now = seoulTime();
+  const { periods, known, open } = hoursAt(restaurantId, now);
+  const today = periods.length ? periodText(periods) : known ? '휴무' : '정보 없음';
+  const weekly = [1, 2, 3, 4, 5, 6, 0].map(day => {
+    const hours = schedule?.get(day);
+    return `<li>${weekdays[day]} · ${hours?.length ? periodText(hours) : hours ? '휴무' : '미등록'}</li>`;
+  }).join('');
+  const exceptions = [...(schedule ?? [])]
+    .filter(([key]) => typeof key === 'string' && key >= now.today)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, hours]) => `<li>${safe(key)} · ${hours.length ? periodText(hours) : '휴무'}</li>`).join('');
+  return `<details class="restaurant-hours">
+    <summary>🕒 오늘 ${today}${open ? ' · 영업 중' : ''}</summary>
+    <p>주간 영업시간</p><ul>${weekly}</ul>
+    ${exceptions ? `<p>공휴일·임시 일정</p><ul>${exceptions}</ul>` : ''}
+  </details>`;
 }
 async function loadMenus() {
   if (!client) return;
@@ -271,6 +364,7 @@ visibleRestaurants.forEach(x => {
           ${menus.length ? '메뉴 최저' : '예상 가격'}
           <strong>${getRestaurantPrice(x).toLocaleString('ko-KR')}원</strong>
         </div>
+        ${hoursMarkup(x.id)}
         <div class="restaurant-card-actions">
           <details class="restaurant-menu-details">
             <summary>🍽️ 메뉴 보기 <span class="restaurant-menu-count">${menus.length}개</span></summary>
@@ -363,7 +457,16 @@ manage.addEventListener('toggle', () => {
     }
   };
 
-  menu.append(editBtn, menuBtn, deleteBtn);
+  const hoursBtn = document.createElement('button');
+  hoursBtn.type = 'button';
+  hoursBtn.textContent = '🕒 영업시간 관리';
+  hoursBtn.disabled = !restaurantHours;
+  hoursBtn.onclick = () => {
+    manage.open = false;
+    openHoursEditor(x);
+  };
+
+  menu.append(editBtn, menuBtn, hoursBtn, deleteBtn);
   manage.append(summary, menu);
   row.append(manage);
 }
@@ -479,6 +582,7 @@ function show(x, saveHistory = true) {
     </div>
 
     ${menuHtml}
+    ${hoursMarkup(x.id)}
 
     <div class="result-reroll">
       <button type="button" id="reroll" class="secondary">🔄 다른 식당 추천받기</button>
@@ -526,13 +630,16 @@ function show(x, saveHistory = true) {
 function pick(excludedId) {
   if (spinning) return;
   const list = mode === 'wheel' ? matchingRestaurants(excludedId) : eligible(excludedId);
+  if (mode === 'wheel' && !list.length && excludedId === undefined) drawWheel([]);
   if (!list.length) {
     if (excludedId !== undefined) {
       $('rerollStatus').textContent = '현재 조건에 맞는 다른 식당이 없습니다.';
       return;
     }
     $('result').classList.remove('hidden');
-    $('result').textContent = $('recommendScope').value === 'favorites'
+    $('result').textContent = $('openOnly').checked
+      ? '현재 영업 중인 것으로 등록된 식당 중 조건에 맞는 곳이 없습니다.'
+      : $('recommendScope').value === 'favorites'
       ? '조건에 맞는 즐겨찾기 식당이 없습니다. 식당을 즐겨찾기에 추가하거나 음식 종류·예산을 변경해 주세요.'
       : '조건에 맞는 식당이 없습니다. 음식 종류·예산을 변경해 주세요.';
     return;
@@ -551,6 +658,7 @@ function pick(excludedId) {
 
   spinning = true;
   const controls = ['pick', 'randomTab', 'wheelTab', 'category', 'budget', 'recommendScope', 'resetHistory'];
+  if (restaurantHours) controls.push('openOnly');
   controls.forEach(id => { $(id).disabled = true; });
   const reroll = $('reroll');
   if (reroll) reroll.setAttribute('aria-disabled', 'true');
@@ -566,6 +674,10 @@ function pick(excludedId) {
 }
 function setMode(next){if(spinning)return;mode=next;$('randomTab').classList.toggle('active',mode==='random');$('wheelTab').classList.toggle('active',mode==='wheel');$('randomPanel').classList.toggle('hidden',mode!=='random');$('wheelPanel').classList.toggle('hidden',mode!=='wheel');$('pick').textContent=mode==='random'?'🎲 랜덤 추천하기':'🎡 룰렛 돌리기';$('result').classList.add('hidden');drawWheel()}
 $('randomTab').onclick=()=>setMode('random');$('wheelTab').onclick=()=>setMode('wheel');$('pick').onclick=()=>pick();$('category').onchange=()=>drawWheel();$('budget').onchange=()=>drawWheel();
+$('openOnly').onchange = () => {
+  $('result').classList.add('hidden');
+  drawWheel();
+};
 $('resetHistory').onclick=()=>{history=[];localStorage.setItem(historyKey,'[]');drawWheel();$('result').classList.add('hidden')};
 $('login').onclick=async()=>{if(!client)return alert('Supabase 연결 설정을 먼저 완료하세요.');const email=$('email').value.trim(),password=$('password').value;if(!email||!password)return alert('이메일과 비밀번호를 입력하세요.');$('login').disabled=true;const {error}=await client.auth.signInWithPassword({email,password});$('password').value='';$('login').disabled=false;if(error)return alert('로그인 실패: '+error.message);await checkAdmin()};
 /* 관리자 비밀번호 입력 후 Enter로 로그인 */
@@ -622,6 +734,136 @@ function validPrice(value, allowZero = false) {
     Number.isInteger(n) &&
     n >= (allowZero ? 0 : 1) &&
     n <= 1000000;
+}
+
+function openHoursEditor(restaurant) {
+  if (!admin || !restaurantHours) return;
+  openEditor(`${restaurant.name} 영업시간`, `
+    <form id="hoursForm">
+      <div class="editor-field">
+        <label for="hoursDay">일정 선택</label>
+        <select id="hoursDay">
+          ${[1, 2, 3, 4, 5, 6, 0].map(day => `<option value="${day}">${weekdays[day]}요일</option>`).join('')}
+          <option value="date">공휴일·임시 일정</option>
+        </select>
+      </div>
+      <div class="editor-field hidden" id="hoursDateField">
+        <label for="hoursDate">예외 날짜</label>
+        <input type="date" id="hoursDate">
+        <p class="note">이 날짜에는 주간 일정 대신 예외 일정을 사용합니다.</p>
+      </div>
+      <div class="editor-field">
+        <label for="hoursState">영업 상태</label>
+        <select id="hoursState">
+          <option value="unknown">미등록 또는 기존 일정 적용</option>
+          <option value="closed">휴무</option>
+          <option value="open">영업</option>
+        </select>
+      </div>
+      <div id="hoursOpenFields" class="hidden">
+        <div id="hoursPeriods"></div>
+        <button type="button" id="hoursAdd" class="secondary">+ 시간 구간 추가</button>
+        <p class="note">브레이크타임 전후에는 구간을 따로 등록하세요. 종료가 다음 날이면 해당 항목을 선택하세요.</p>
+      </div>
+      <p class="note" id="hoursEditStatus" role="status"></p>
+      <div class="editor-actions"><button type="submit" class="primary">선택한 일정 저장</button></div>
+    </form>
+  `);
+
+  const form = $('hoursForm');
+  const day = $('hoursDay');
+  const date = $('hoursDate');
+  const state = $('hoursState');
+  const rows = $('hoursPeriods');
+  const add = $('hoursAdd');
+  const status = $('hoursEditStatus');
+  const selectedKey = () => day.value === 'date' ? date.value : Number(day.value);
+
+  function addPeriod([start, end] = [660, 1260]) {
+    const row = document.createElement('div');
+    row.className = 'hours-period editor-field';
+    row.innerHTML = `
+      <label>시작 <input type="time" data-start value="${clockText(start)}" required></label>
+      <label>종료 <input type="time" data-end value="${clockText(end)}" required></label>
+      <label><input type="checkbox" data-overnight ${end >= 1440 ? 'checked' : ''}> 다음 날 종료</label>
+      <button type="button" class="muted">구간 삭제</button>`;
+    row.querySelector('button').onclick = () => {
+      row.remove();
+      add.disabled = false;
+    };
+    rows.append(row);
+    add.disabled = rows.children.length >= 8;
+  }
+
+  function updateState() {
+    const open = state.value === 'open';
+    $('hoursOpenFields').classList.toggle('hidden', !open);
+    if (open && !rows.children.length) addPeriod();
+    rows.querySelectorAll('input').forEach(input => { input.disabled = !open; });
+  }
+
+  function loadSelection() {
+    const isDate = day.value === 'date';
+    $('hoursDateField').classList.toggle('hidden', !isDate);
+    date.required = isDate;
+    const periods = restaurantHours?.get(restaurant.id)?.get(selectedKey());
+    rows.replaceChildren();
+    add.disabled = false;
+    state.value = periods?.length ? 'open' : periods ? 'closed' : 'unknown';
+    periods?.forEach(addPeriod);
+    status.textContent = '';
+    updateState();
+  }
+
+  date.value = seoulTime().today;
+  day.onchange = date.onchange = loadSelection;
+  state.onchange = updateState;
+  add.onclick = () => addPeriod();
+  loadSelection();
+
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (!admin) return;
+    const key = selectedKey();
+    const keyColumn = typeof key === 'string' ? 'special_date' : 'weekday';
+    const unset = state.value === 'unknown';
+    const minutes = input => {
+      const [hour, minute] = input.value.split(':').map(Number);
+      return hour * 60 + minute;
+    };
+    const periods = state.value === 'open' ? Array.from(rows.children, row => [
+      minutes(row.querySelector('[data-start]')),
+      minutes(row.querySelector('[data-end]')) + (row.querySelector('[data-overnight]').checked ? 1440 : 0)
+    ]).sort(([a], [b]) => a - b) : [];
+    if (state.value === 'open' && (!periods.length || periods.some(([start, end], index) =>
+      !(end > start && end <= start + 1440) || (index > 0 && start < periods[index - 1][1])
+    ))) {
+      status.textContent = '종료 시각, 다음 날 여부, 시간 구간이 겹치는지 확인해 주세요.';
+      return;
+    }
+    const controls = Array.from(form.elements).filter(control => !control.disabled);
+    controls.forEach(control => { control.disabled = true; });
+    status.textContent = '저장 중…';
+    try {
+      const table = client.from('restaurant_hours');
+      const { error } = unset
+        ? await table.delete().eq('restaurant_id', restaurant.id).eq(keyColumn, key)
+        : await table.upsert({ restaurant_id: restaurant.id, [keyColumn]: key, periods },
+          { onConflict: `restaurant_id,${keyColumn}` });
+      if (error) throw error;
+      const schedule = restaurantHours.get(restaurant.id) ?? new Map();
+      if (unset) schedule.delete(key);
+      else schedule.set(key, periods);
+      restaurantHours.set(restaurant.id, schedule);
+      render();
+      if (!spinning) drawWheel();
+      status.textContent = '저장했습니다.';
+    } catch (error) {
+      status.textContent = `저장 실패: ${error.message}`;
+    } finally {
+      controls.forEach(control => { control.disabled = false; });
+    }
+  };
 }
 
 function openRestaurantEditor(restaurant) {
