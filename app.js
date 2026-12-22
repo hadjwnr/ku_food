@@ -403,7 +403,7 @@ visibleRestaurants.forEach(x => {
 
     const menuHtml = menus.length
       ? menus.map(m => `
-          <div style="display:flex;justify-content:space-between;gap:12px;padding:6px 0;font-size:14px;">
+          <div class="restaurant-menu-row">
             <span>${safe(m.name)}</span>
             <strong>${Number(m.price).toLocaleString('ko-KR')}원</strong>
           </div>
@@ -423,12 +423,12 @@ visibleRestaurants.forEach(x => {
         ${hoursMarkup(x.id)}
         <div class="restaurant-card-actions">
           <details class="restaurant-menu-details">
-            <summary>🍽️ 메뉴 보기 <span class="restaurant-menu-count">${menus.length}개</span></summary>
+            <summary>메뉴 보기 <span class="restaurant-menu-count">${menus.length}개</span></summary>
             <div class="restaurant-menu-list">${menuHtml}</div>
           </details>
           <a class="restaurant-map-link" href="${safe(restaurantMapUrl(x))}"
              target="_blank" rel="noopener noreferrer"
-             aria-label="${safe(x.name)} ${restaurantMapLabel(x)}">🗺️ ${restaurantMapLabel(x)}</a>
+             aria-label="${safe(x.name)} ${restaurantMapLabel(x)}">${restaurantMapLabel(x)} ↗</a>
           ${campusWalkLink(x)}
         </div>
       </div>
@@ -465,7 +465,7 @@ manage.addEventListener('toggle', () => {
 });
 
   const summary = document.createElement('summary');
-  summary.textContent = '⚙️ 관리';
+  summary.textContent = '관리';
   summary.setAttribute('aria-label', `${x.name} 관리 메뉴 열기`);
 
   const menu = document.createElement('div');
@@ -604,7 +604,7 @@ function show(x, saveHistory = true) {
   const menuHtml = allMenus.length
     ? `
       <div class="result-menus">
-        <div class="result-section-title">🍽️ 예산에 맞는 메뉴</div>
+        <div class="result-section-title">예산에 맞는 메뉴</div>
         ${
           affordableMenus.length
             ? affordableMenus.map(menu => `
@@ -621,7 +621,7 @@ function show(x, saveHistory = true) {
 
   result.innerHTML = `
     <div class="result-top">
-      <span class="result-label">🎉 오늘의 추천</span>
+      <span class="result-label">오늘의 추천</span>
       <button
         type="button"
         id="resultFavorite"
@@ -642,14 +642,14 @@ function show(x, saveHistory = true) {
     ${hoursMarkup(x.id)}
 
     <div class="result-reroll">
-      <button type="button" id="reroll" class="secondary">🔄 다른 식당 추천받기</button>
+      <button type="button" id="reroll" class="secondary">다른 식당 추천받기</button>
       <p id="rerollStatus" class="note" role="status"></p>
     </div>
     <a
       href="${safe(restaurantMapUrl(x))}"
       target="_blank"
       rel="noopener noreferrer"
-    >🗺️ ${restaurantMapLabel(x)}</a>
+    >${restaurantMapLabel(x)} ↗</a>
     ${campusWalkLink(x)}
   `;
 
@@ -730,7 +730,7 @@ function pick(excludedId) {
     controls.forEach(id => { $(id).disabled = false; });
   }, 4100);
 }
-function setMode(next){if(spinning)return;mode=next;$('randomTab').classList.toggle('active',mode==='random');$('wheelTab').classList.toggle('active',mode==='wheel');$('randomPanel').classList.toggle('hidden',mode!=='random');$('wheelPanel').classList.toggle('hidden',mode!=='wheel');$('pick').textContent=mode==='random'?'🎲 랜덤 추천하기':'🎡 룰렛 돌리기';$('result').classList.add('hidden');drawWheel()}
+function setMode(next){if(spinning)return;mode=next;$('randomTab').setAttribute('aria-pressed',String(mode==='random'));$('wheelTab').setAttribute('aria-pressed',String(mode==='wheel'));$('randomTab').classList.toggle('active',mode==='random');$('wheelTab').classList.toggle('active',mode==='wheel');$('randomPanel').classList.toggle('hidden',mode!=='random');$('wheelPanel').classList.toggle('hidden',mode!=='wheel');$('pick').textContent=mode==='random'?'랜덤 추천하기':'룰렛 돌리기';$('result').classList.add('hidden');drawWheel()}
 $('randomTab').onclick=()=>setMode('random');$('wheelTab').onclick=()=>setMode('wheel');$('pick').onclick=()=>pick();$('category').onchange=()=>drawWheel();$('budget').onchange=()=>drawWheel();
 $('openOnly').onchange = () => {
   $('result').classList.add('hidden');
@@ -1032,7 +1032,7 @@ function openMenuEditor(restaurant) {
         <div class="editor-menu">
           <div>
             <strong>${safe(m.name)}</strong>
-            <small style="display:block;color:#64748b;">
+            <small class="editor-menu-price">
               ${Number(m.price).toLocaleString('ko-KR')}원
             </small>
           </div>
@@ -1046,7 +1046,7 @@ function openMenuEditor(restaurant) {
       `).join('') : '<p class="note">등록된 메뉴가 없습니다.</p>'}
     </div>
 
-    <h3 style="margin-top:24px;">+ 새 메뉴 추가</h3>
+    <h3 class="editor-add-heading">+ 새 메뉴 추가</h3>
 
     <form id="addMenuForm">
       <div class="editor-field">
@@ -1225,3 +1225,4 @@ $('recommendScope').addEventListener('change', () => {
 });
 
 (async()=>{await load();await checkAdmin();if(client){client.auth.onAuthStateChange(()=>{setTimeout(checkAdmin,0)})}})();
+
