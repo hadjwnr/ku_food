@@ -243,3 +243,46 @@ nav a { display: flex; align-items: center; min-height: var(--touch); color: var
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; }
 }
+
+
+/* v2.5: public loading/retry and compact recommendation controls. */
+.data-notice { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--ds-spacing-sm); margin-bottom: var(--ds-spacing-md); padding: var(--ds-spacing-md); }
+.data-notice-text { flex: 1 1 200px; min-width: 0; }
+#dataMessage { color: var(--text); font-weight: var(--ds-font-weight-caption-strong); }
+.data-notice .note { margin-top: var(--ds-spacing-xxs); }
+.data-notice[data-state="error"] { border-color: var(--danger); }
+.data-notice[data-state="warning"] { border-color: var(--ds-color-surface-chip-translucent); }
+.filter-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--ds-spacing-xs); }
+.filter-toggle, .filter-summary { display: none; }
+.filter-reset { width: 100%; margin-top: var(--ds-spacing-md); }
+.open-only:has(input:disabled) { color: var(--secondary); cursor: not-allowed; }
+.candidate-status { margin: 0 auto var(--ds-spacing-md); text-align: center; max-width: 440px; }
+#candidateCount { font-weight: var(--ds-font-weight-body-strong); color: var(--ds-color-on-dark); font-variant-numeric: tabular-nums; }
+#candidateHint { font-size: var(--ds-text-caption); color: var(--ds-color-body-muted); margin-top: var(--ds-spacing-xxs); }
+#candidateHint:empty { display: none; }
+.mobile-nav { display: none; }
+@media (max-width: 735px) {
+  .filter-toggle { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .filter-summary { display: block; margin-top: var(--ds-spacing-xs); }
+  .filter-card.is-collapsed .filter-fields { display: none; }
+}
+@media (max-width: 560px) {
+  :root { scroll-padding-bottom: calc(64px + env(safe-area-inset-bottom, 0px)); }
+  .site-header .nav-inner > nav { display: none; }
+  .wrap { padding-bottom: calc(var(--ds-spacing-xxl) + 64px + env(safe-area-inset-bottom, 0px)); }
+  .mobile-nav {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    position: fixed;
+    inset: auto 0 0;
+    z-index: 50;
+    gap: 0;
+    background: var(--page);
+    border-top: 1px solid var(--line);
+    padding: var(--ds-spacing-xxs) max(var(--ds-spacing-xs), env(safe-area-inset-right, 0px)) calc(var(--ds-spacing-xxs) + env(safe-area-inset-bottom, 0px)) max(var(--ds-spacing-xs), env(safe-area-inset-left, 0px));
+  }
+  .mobile-nav a { justify-content: center; text-align: center; color: var(--accent); min-width: 0; font-size: var(--ds-text-caption); }
+  .hero { margin-bottom: var(--ds-spacing-md); }
+  .hero h1 { font-size: var(--ds-text-display-md); }
+  .stage { padding: var(--ds-spacing-lg) 0 var(--ds-spacing-md); }
+}
