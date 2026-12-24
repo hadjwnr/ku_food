@@ -1,12 +1,25 @@
 "use strict";
 const $=id=>document.getElementById(id);
 const config=window.FOOD_CONFIG||{};
-const configured=/^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/i.test(config.supabaseUrl||'') && !String(config.supabaseAnonKey||'').startsWith('YOUR_');
-const client=configured && window.supabase ? window.supabase.createClient(config.supabaseUrl,config.supabaseAnonKey) : null;
+const configured=/^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/i.test(config.supabaseUrl||'') && !!String(config.supabaseAnonKey||'').trim() && !String(config.supabaseAnonKey||'').startsWith('YOUR_');
+function createClient() {
+  try {
+    return configured && window.supabase ? window.supabase.createClient(config.supabaseUrl,config.supabaseAnonKey) : null;
+  } catch (error) {
+    console.error('Supabase 초기화 실패:', error);
+    return null;
+  }
+}
+let client = createClient();
 let restaurants=[], history=[], mode='random', spinning=false, admin=false;
 let wheelSettled = false;
 let restaurantMenus = [];
 let restaurantHours = null;
+let loadState = 'loading';
+let hoursFailed = false;
+let loadGeneration = 0;
+let spinTimer = null;
+let authSubscribed = false;
 const weekdays = ['일', '월', '화', '수', '목', '금', '토'];
 const weeklyGroups = { weekdays: [1, 2, 3, 4, 5], weekend: [6, 0] };
 const seoulClock = new Intl.DateTimeFormat('en-CA', {
@@ -16,6 +29,55 @@ const seoulClock = new Intl.DateTimeFormat('en-CA', {
 
 const favoritesKey = 'knu-food-favorites-v1';
 const recentKey = 'knu-food-recent-v1';
+const preferencesKey = 'knu-food-recommend-preferences-v1';
+
+function writeStoredValue(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Browser storage can be blocked or full. Continue in memory.
+  }
+}
+
+function readPreferences() {
+  try {
+    const value = JSON.parse(localStorage.getItem(preferencesKey) || '{}');
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  } catch {
+    return {};
+  }
+}
+let openOnlyPreference = false;
+
+function restorePreferences() {
+  const saved = readPreferences();
+  for (const id of ['category', 'budget', 'recommendScope']) {
+    const control = $(id);
+    if (typeof saved[id] === 'string' && Array.from(control.options).some(option => option.value === saved[id])) {
+      control.value = saved[id];
+    }
+  }
+  openOnlyPreference = saved.openOnly === true;
+}
+
+function savePreferences() {
+  writeStoredValue(preferencesKey, {
+    category: $('category').value,
+    budget: $('budget').value,
+    recommendScope: $('recommendScope').value,
+    openOnly: openOnlyPreference
+  });
+}
+
+function updateFilterSummary() {
+  const category = $('category').value === 'all' ? '전체 음식' : $('category').value;
+  const budget = $('budget').value === '999999' ? '예산 상관없음' : Number($('budget').value).toLocaleString('ko-KR') + '원 이하';
+  const scope = $('recommendScope').value === 'favorites' ? '내 즐겨찾기만' : '전체 식당';
+  $('filterSummary').textContent = [category, budget, scope, ...($('openOnly').checked ? ['영업 중'] : openOnlyPreference ? ['영업 중 조건 사용 불가'] : [])].join(' · ');
+  $('scopeInfo').textContent = $('recommendScope').value === 'favorites'
+    ? '즐겨찾기한 식당 중 음식 종류와 예산에 맞는 곳에서 추천합니다.'
+    : '음식 종류와 예산에 맞는 전체 식당에서 추천합니다.';
+}
 
 function readStoredArray(key) {
   try {
@@ -98,6 +160,7 @@ const filtered = () => {
   });
 };
 function matchingRestaurants(excludedId) {
+  if (loadState !== 'ready') return [];
   const favoritesOnly = $('recommendScope').value === 'favorites';
   const now = $('openOnly').checked ? seoulTime() : null;
   return filtered().filter(restaurant =>
@@ -115,27 +178,125 @@ function eligible(excludedId) {
 function setStatus(message){$('adminStatus').textContent=message}
 function updateAdmin(){ $('adminOnly').classList.toggle('hidden',!admin);$('logout').classList.toggle('hidden',!admin);$('login').classList.toggle('hidden',admin);$('email').classList.toggle('hidden',admin);$('password').classList.toggle('hidden',admin);render() }
 async function checkAdmin(){if(!client){admin=false;setStatus('Supabase 설정이 필요합니다. README.md를 확인하세요.');updateAdmin();return}try{const {data:{user},error}=await client.auth.getUser();if(error && error.name!=='AuthSessionMissingError')throw error;if(!user){admin=false;setStatus('식당 목록은 누구나 볼 수 있습니다. 관리자만 로그인하여 수정할 수 있습니다.')}else{const {data,error:roleError}=await client.from('restaurant_admins').select('user_id').eq('user_id',user.id).maybeSingle();if(roleError)throw roleError;admin=!!data;setStatus(admin?'관리자 로그인됨 · 식당 및 메뉴 관리 가능':'로그인됨 · 관리자 권한 없음')} }catch(e){admin=false;setStatus('권한 확인 오류: '+e.message)}updateAdmin()}
+// Read-only request timeouts prevent a stalled connection from looking like an empty catalog.
+function withTimeout(promise, milliseconds = 15000) {
+  let timer;
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('조회 시간 초과')), milliseconds); })
+  ]).finally(() => clearTimeout(timer));
+}
+
+function updateDataNotice() {
+  const notice = $('dataNotice');
+  const retry = $('retryData');
+  const warning = loadState === 'ready' && hoursFailed;
+  notice.classList.toggle('hidden', loadState === 'ready' && !warning);
+  notice.dataset.state = warning ? 'warning' : loadState;
+  retry.classList.toggle('hidden', loadState !== 'error' && !warning);
+  retry.disabled = spinning || loadState === 'loading';
+  if (loadState === 'loading') {
+    $('dataMessage').textContent = '식당 정보를 불러오는 중입니다.';
+    $('dataDetail').textContent = '잠시만 기다려 주세요.';
+  } else if (loadState === 'error') {
+    $('dataMessage').textContent = '식당 정보를 불러오지 못했습니다.';
+    $('dataDetail').textContent = '연결 상태를 확인하거나 다시 시도해 주세요. 아직 식당이 없는 상태와는 다릅니다.';
+  } else if (warning) {
+    $('dataMessage').textContent = '영업시간 정보를 불러오지 못했습니다.';
+    $('dataDetail').textContent = '식당과 메뉴는 이용할 수 있지만 영업 중 필터는 잠시 사용할 수 없습니다.';
+  }
+}
+
+function syncHoursFilter(now = seoulTime()) {
+  const checkbox = $('openOnly');
+  const knownCount = loadState === 'ready' && restaurantHours
+    ? restaurants.filter(restaurant => hoursAt(restaurant.id, now).known).length
+    : 0;
+  const available = loadState === 'ready' && restaurantHours !== null && knownCount > 0;
+  checkbox.disabled = !available || spinning;
+  // A saved selection is restored only when today's actual schedule data is available.
+  // Do not overwrite the saved preference during a temporary lookup failure.
+  if (!spinning) checkbox.checked = available && openOnlyPreference;
+  if (loadState !== 'ready') {
+    $('hoursStatus').textContent = '';
+  } else if (hoursFailed) {
+    $('hoursStatus').textContent = '영업시간 조회 실패 · 다시 시도할 수 있습니다.';
+  } else if (!knownCount) {
+    $('hoursStatus').textContent = '오늘 영업시간이 등록된 식당이 없어 이 필터는 사용할 수 없습니다.';
+  } else {
+    const unknown = restaurants.length - knownCount;
+    $('hoursStatus').textContent = unknown
+      ? '오늘 영업시간 미확인 ' + unknown + '곳 · 영업 중 필터 사용 시 제외됩니다.'
+      : '';
+  }
+  return knownCount;
+}
+
+function updateRecommendationState() {
+  syncHoursFilter();
+  updateFilterSummary();
+  updateDataNotice();
+  const matching = matchingRestaurants();
+  $('candidateCount').textContent = loadState === 'loading' ? '추천 후보 확인 중'
+    : loadState === 'error' ? '추천 후보 확인 불가'
+    : '조건에 맞는 식당 ' + matching.length + '곳';
+  $('candidateHint').textContent = loadState !== 'ready' ? ''
+    : matching.length ? (openOnlyPreference && !$('openOnly').checked ? '영업시간 정보 부족으로 저장된 영업 중 조건은 적용되지 않았습니다.' : '')
+    : restaurants.length === 0 ? '등록된 식당이 없습니다.'
+    : $('openOnly').checked ? '현재 조건에 맞는 영업 중 식당이 없습니다. 추천 조건을 변경해 보세요.'
+    : $('recommendScope').value === 'favorites' ? '즐겨찾기를 추가하거나 추천 조건을 변경해 보세요.'
+    : '음식 종류 또는 예산을 변경해 보세요.';
+  $('pick').disabled = spinning || loadState !== 'ready' || matching.length === 0;
+  for (const id of ['randomTab', 'wheelTab', 'category', 'budget', 'recommendScope', 'resetHistory', 'resetFilters']) {
+    $(id).disabled = spinning;
+  }
+}
+
+function cancelSpin() {
+  if (spinTimer !== null) clearTimeout(spinTimer);
+  spinTimer = null;
+  spinning = false;
+  wheelSettled = false;
+}
+
 async function load() {
-  if (!client) {
-    setStatus('config.js에 Supabase 연결 정보를 입력하세요.');
-    render();
-    return;
-  }
-
-  const { data, error } = await client
-    .from('restaurants')
-    .select('id,name,category,price,map_url')
-    .order('name');
-
-  if (error) {
-    setStatus('식당 조회 실패: ' + error.message);
-    return;
-  }
-
-  restaurants = data || [];
-
-  await Promise.all([loadMenus(), loadHours()]);
+  const generation = ++loadGeneration;
+  cancelSpin();
+  loadState = 'loading';
+  hoursFailed = false;
+  $('result').classList.add('hidden');
   render();
+  if (!client) client = createClient();
+  try {
+    if (!client) throw new Error('Supabase 연결 설정 또는 라이브러리 오류');
+    const [restaurantResult, menus, hours] = await Promise.all([
+      withTimeout(client.from('restaurants').select('id,name,category,price,map_url').order('name')),
+      withTimeout(loadMenus()),
+      withTimeout(loadHours()).then(data => ({ data, failed: false }), error => {
+        console.warn('영업시간 조회 실패:', error);
+        return { data: null, failed: true };
+      })
+    ]);
+    if (restaurantResult.error) throw restaurantResult.error;
+    if (generation !== loadGeneration) return false;
+    restaurants = restaurantResult.data || [];
+    restaurantMenus = menus;
+    restaurantHours = hours.data;
+    hoursFailed = hours.failed;
+    loadState = 'ready';
+    render();
+    return true;
+  } catch (error) {
+    if (generation !== loadGeneration) return false;
+    console.error('식당/메뉴 조회 실패:', error);
+    // Never use a failed or stale menu lookup for a budget recommendation.
+    restaurants = [];
+    restaurantMenus = [];
+    restaurantHours = null;
+    loadState = 'error';
+    render();
+    return false;
+  }
 }
 
 async function loadHours() {
@@ -145,22 +306,32 @@ async function loadHours() {
     const { data, error } = await client.from('restaurant_hours')
       .select('restaurant_id,weekday,special_date,periods').order('id')
       .range(offset, offset + pageSize - 1);
-    if (error) {
-      restaurantHours = null;
-      $('openOnly').checked = false;
-      $('openOnly').disabled = true;
-      $('hoursStatus').textContent = '영업시간 정보를 불러올 수 없습니다.';
-      return;
-    }
+    if (error) throw error;
     for (const row of data) {
       if (!schedules.has(row.restaurant_id)) schedules.set(row.restaurant_id, new Map());
       schedules.get(row.restaurant_id).set(row.special_date ?? row.weekday, row.periods);
     }
     if (data.length < pageSize) break;
   }
-  restaurantHours = schedules;
-  $('openOnly').disabled = false;
-  $('hoursStatus').textContent = '';
+  return schedules;
+}
+
+function subscribeAuth() {
+  if (!client || authSubscribed) return;
+  authSubscribed = true;
+  client.auth.onAuthStateChange(() => { setTimeout(checkAdmin, 0); });
+}
+
+async function retryData() {
+  if (loadState === 'loading' || spinning) return;
+  if (!client && !window.supabase) {
+    // A missing CDN script can only be recovered by loading the page again.
+    window.location.reload();
+    return;
+  }
+  await load();
+  subscribeAuth();
+  await checkAdmin();
 }
 
 function seoulTime(date = new Date()) {
@@ -186,7 +357,7 @@ function hoursAt(restaurantId, now) {
   const periods = [...carry, ...(today ?? [])];
   return {
     periods,
-    known: today !== undefined || carry.length > 0,
+    known: today !== undefined || carry.some(([start, end]) => now.minute >= start && now.minute < end),
     open: periods.some(([start, end]) => now.minute >= start && now.minute < end)
   };
 }
@@ -203,7 +374,8 @@ function periodText(periods) {
 }
 
 function visitStatus(periods, known, minute) {
-  if (!periods.length) return known ? '오늘 휴무' : '영업시간 정보 없음';
+  if (!known) return '영업시간 정보 없음';
+  if (!periods.length) return '오늘 휴무';
   let closing = null;
   for (const [start, end] of periods) {
     if (closing !== null) {
@@ -223,7 +395,7 @@ function visitStatus(periods, known, minute) {
 }
 
 function hoursMarkup(restaurantId) {
-  if (!restaurantHours) return '';
+  if (!restaurantHours) return '<p class="note restaurant-hours">영업시간 조회 불가</p>';
   const schedule = restaurantHours.get(restaurantId);
   const now = seoulTime();
   const { periods, known } = hoursAt(restaurantId, now);
@@ -231,7 +403,7 @@ function hoursMarkup(restaurantId) {
   nextDay.setUTCDate(nextDay.getUTCDate() + 1);
   const nextException = schedule?.has(nextDay.toISOString().slice(0, 10));
   const statusPeriods = nextException ? periods.map(([start, end]) => [start, Math.min(end, 1440)]) : periods;
-  const today = periods.length ? periodText(periods) : known ? '휴무' : '정보 없음';
+  const today = !known ? '정보 없음' : periods.length ? periodText(periods) : '휴무';
   const weekly = [1, 2, 3, 4, 5, 6, 0].map(day => {
     const hours = schedule?.get(day);
     return `<li>${weekdays[day]} · ${hours?.length ? periodText(hours) : hours ? '휴무' : '미등록'}</li>`;
@@ -248,19 +420,13 @@ function hoursMarkup(restaurantId) {
   </details>`;
 }
 async function loadMenus() {
-  if (!client) return;
-
   const { data, error } = await client
     .from('restaurant_menus')
     .select('id,restaurant_id,name,price')
     .order('price', { ascending: true });
 
-  if (error) {
-    console.error('메뉴 조회 실패:', error.message);
-    return;
-  }
-
-  restaurantMenus = data || [];
+  if (error) throw error;
+  return data || [];
 }
 function getRestaurantPrice(restaurant) {
   const menus = restaurantMenus.filter(
@@ -281,13 +447,17 @@ function toggleFavorite(id) {
     favorites = [...favorites, id];
   }
 
-  localStorage.setItem(favoritesKey, JSON.stringify(favorites));
+  writeStoredValue(favoritesKey, favorites);
   render();
 }
 
 function renderRecent() {
   const el = $('recentList');
   el.replaceChildren();
+  if (loadState !== 'ready') {
+    el.textContent = '식당 정보를 불러온 뒤 최근 추천 기록을 표시합니다.';
+    return;
+  }
 
   const entries = recentPicks
     .map(id => restaurants.find(r => r.id === id))
@@ -309,7 +479,11 @@ function renderRecent() {
     button.type = 'button';
     button.className = 'secondary';
     button.textContent = '다시 보기';
-    button.onclick = () => show(x, false);
+    button.onclick = () => {
+      if (spinning || loadState !== 'ready') return;
+      show(x, false);
+      $('result').scrollIntoView({ block: 'start', behavior: 'auto' });
+    };
 
     row.append(name, button);
     el.append(row);
@@ -319,6 +493,30 @@ function renderRecent() {
 function render() {
   const el = $('items');
   el.replaceChildren();
+  updateRecommendationState();
+
+  if (loadState !== 'ready') {
+    $('count').textContent = loadState === 'loading' ? '불러오는 중' : '조회 실패';
+    $('favoriteCount').textContent = '즐겨찾기 확인 대기';
+    $('missingHoursOnly').closest('label').classList.add('hidden');
+    const status = document.createElement('div');
+    status.className = 'restaurant-empty';
+    const message = document.createElement('p');
+    message.textContent = loadState === 'loading' ? '식당 정보를 불러오는 중입니다.' : '식당 목록을 불러오지 못했습니다.';
+    status.append(message);
+    if (loadState === 'error') {
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'secondary';
+      retry.textContent = '다시 시도';
+      retry.onclick = retryData;
+      status.append(retry);
+    }
+    el.append(status);
+    renderRecent();
+    drawWheel([]);
+    return;
+  }
 
 const search = $('restaurantSearch').value.trim().toLowerCase();
 const sort = $('restaurantSort').value;
@@ -552,7 +750,8 @@ function drawWheel(list = matchingRestaurants()) {
   if (spinning) return;
 
   wheelSettled = false;
-  $('wheelInfo').textContent = '룰렛을 돌려 오늘의 식당을 정해보세요.';
+  $('wheelInfo').textContent = loadState !== 'ready' ? '식당 정보를 확인하고 있습니다.'
+    : list.length ? '룰렛을 돌려 오늘의 식당을 정해보세요.' : '조건에 맞는 식당이 없습니다.';
   const wheel = $('wheel');
   wheel.style.transition = 'none';
   wheel.style.transform = 'rotate(0deg)';
@@ -586,6 +785,7 @@ function drawWheel(list = matchingRestaurants()) {
   wheel.style.transition = '';
 }
 function show(x, saveHistory = true) {
+  if (loadState !== 'ready' || spinning) return;
   const result = $('result');
   const restoreRerollFocus = document.activeElement?.id === 'reroll';
   result.classList.remove('hidden');
@@ -668,10 +868,7 @@ function show(x, saveHistory = true) {
     ...recentPicks.filter(id => id !== x.id)
   ].slice(0, 10);
 
-  localStorage.setItem(
-    recentKey,
-    JSON.stringify(recentPicks)
-  );
+  writeStoredValue(recentKey, recentPicks);
 
   renderRecent();
 
@@ -680,13 +877,11 @@ function show(x, saveHistory = true) {
     x.id
   ].slice(-Math.max(1, restaurants.length));
 
-  localStorage.setItem(
-    historyKey,
-    JSON.stringify(history)
-  );
+  writeStoredValue(historyKey, history);
 }
 function pick(excludedId) {
-  if (spinning) return;
+  if (spinning || loadState !== 'ready') return;
+  updateRecommendationState();
   const list = mode === 'wheel' ? matchingRestaurants(excludedId) : eligible(excludedId);
   if (mode === 'wheel' && !list.length && excludedId === undefined) drawWheel([]);
   if (!list.length) {
@@ -715,28 +910,63 @@ function pick(excludedId) {
   drawWheel(list);
 
   spinning = true;
-  const controls = ['pick', 'randomTab', 'wheelTab', 'category', 'budget', 'recommendScope', 'resetHistory'];
-  if (restaurantHours) controls.push('openOnly');
-  controls.forEach(id => { $(id).disabled = true; });
+  updateRecommendationState();
   const reroll = $('reroll');
   if (reroll) reroll.setAttribute('aria-disabled', 'true');
+  if ($('resultFavorite')) $('resultFavorite').disabled = true;
   $('wheel').style.transform = `rotate(${rotation}deg)`;
   $('wheelInfo').textContent = '두근두근...';
-  setTimeout(() => {
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  spinTimer = setTimeout(() => {
+    spinTimer = null;
     spinning = false;
     wheelSettled = true;
     show(winner);
     $('wheelInfo').textContent = `🎉 ${winner.name}!`;
-    controls.forEach(id => { $(id).disabled = false; });
-  }, 4100);
+    updateRecommendationState();
+  }, reducedMotion ? 0 : 4100);
 }
-function setMode(next){if(spinning)return;mode=next;$('randomTab').setAttribute('aria-pressed',String(mode==='random'));$('wheelTab').setAttribute('aria-pressed',String(mode==='wheel'));$('randomTab').classList.toggle('active',mode==='random');$('wheelTab').classList.toggle('active',mode==='wheel');$('randomPanel').classList.toggle('hidden',mode!=='random');$('wheelPanel').classList.toggle('hidden',mode!=='wheel');$('pick').textContent=mode==='random'?'랜덤 추천하기':'룰렛 돌리기';$('result').classList.add('hidden');drawWheel()}
-$('randomTab').onclick=()=>setMode('random');$('wheelTab').onclick=()=>setMode('wheel');$('pick').onclick=()=>pick();$('category').onchange=()=>drawWheel();$('budget').onchange=()=>drawWheel();
-$('openOnly').onchange = () => {
+function setMode(next){if(spinning)return;mode=next;$('randomTab').setAttribute('aria-pressed',String(mode==='random'));$('wheelTab').setAttribute('aria-pressed',String(mode==='wheel'));$('randomTab').classList.toggle('active',mode==='random');$('wheelTab').classList.toggle('active',mode==='wheel');$('randomPanel').classList.toggle('hidden',mode!=='random');$('wheelPanel').classList.toggle('hidden',mode!=='wheel');$('pick').textContent=mode==='random'?'랜덤 추천하기':'룰렛 돌리기';$('result').classList.add('hidden');updateRecommendationState();drawWheel()}
+$('randomTab').onclick = () => setMode('random');
+$('wheelTab').onclick = () => setMode('wheel');
+$('pick').onclick = () => pick();
+
+function changeRecommendationConditions() {
+  if (spinning) return;
+  savePreferences();
   $('result').classList.add('hidden');
+  updateRecommendationState();
+  drawWheel();
+}
+$('category').onchange = changeRecommendationConditions;
+$('budget').onchange = changeRecommendationConditions;
+$('recommendScope').onchange = changeRecommendationConditions;
+$('openOnly').onchange = () => {
+  openOnlyPreference = $('openOnly').checked;
+  changeRecommendationConditions();
+};
+$('resetFilters').onclick = () => {
+  if (spinning) return;
+  $('category').value = 'all';
+  $('budget').value = '999999';
+  $('recommendScope').value = 'all';
+  openOnlyPreference = false;
+  changeRecommendationConditions();
+};
+$('toggleFilters').onclick = () => {
+  const collapsed = $('filterCard').classList.toggle('is-collapsed');
+  $('toggleFilters').setAttribute('aria-expanded', String(!collapsed));
+  $('toggleFilters').textContent = collapsed ? '조건 변경' : '접기';
+};
+$('retryData').onclick = retryData;
+$('resetHistory').onclick = () => {
+  if (spinning) return;
+  history = [];
+  writeStoredValue(historyKey, history);
+  $('result').classList.add('hidden');
+  updateRecommendationState();
   drawWheel();
 };
-$('resetHistory').onclick=()=>{history=[];localStorage.setItem(historyKey,'[]');drawWheel();$('result').classList.add('hidden')};
 $('login').onclick=async()=>{if(!client)return alert('Supabase 연결 설정을 먼저 완료하세요.');const email=$('email').value.trim(),password=$('password').value;if(!email||!password)return alert('이메일과 비밀번호를 입력하세요.');$('login').disabled=true;const {error}=await client.auth.signInWithPassword({email,password});$('password').value='';$('login').disabled=false;if(error)return alert('로그인 실패: '+error.message);await checkAdmin()};
 /* 관리자 비밀번호 입력 후 Enter로 로그인 */
 $('password').addEventListener('keydown', (event) => {
@@ -933,6 +1163,8 @@ function openHoursEditor(restaurant) {
       if (unset) schedule.delete(key);
       else keys.forEach(target => schedule.set(target, periods));
       restaurantHours.set(restaurant.id, schedule);
+      cancelSpin();
+      $('result').classList.add('hidden');
       render();
       if (!spinning) drawWheel();
       status.textContent = group ? `${group.length}개 요일에 저장했습니다.` : '저장했습니다.';
@@ -1095,9 +1327,8 @@ function openMenuEditor(restaurant) {
       return;
     }
 
-    await loadMenus();
-    render();
-    openMenuEditor(restaurant);
+    if (await load()) openMenuEditor(restaurant);
+    else closeEditor();
   };
 
   $('editorMenuList').onclick = async e => {
@@ -1129,9 +1360,8 @@ function openMenuEditor(restaurant) {
         return;
       }
 
-      await loadMenus();
-      render();
-      openMenuEditor(restaurant);
+      if (await load()) openMenuEditor(restaurant);
+      else closeEditor();
     }
   };
 }
@@ -1190,9 +1420,8 @@ function openMenuItemEditor(restaurant, menu) {
       return;
     }
 
-    await loadMenus();
-    render();
-    openMenuEditor(restaurant);
+    if (await load()) openMenuEditor(restaurant);
+    else closeEditor();
   };
 }
 $('restaurantSearch').addEventListener('input', render);
@@ -1208,21 +1437,27 @@ $('clearRecent').onclick = () => {
   if (!confirm('최근 추천 기록을 모두 삭제할까요?')) return;
 
   recentPicks = [];
-  localStorage.setItem(recentKey, '[]');
+  writeStoredValue(recentKey, recentPicks);
   renderRecent();
 };
 
-$('recommendScope').addEventListener('change', () => {
-  const favoritesMode =
-    $('recommendScope').value === 'favorites';
-
-  $('scopeInfo').textContent = favoritesMode
-    ? '즐겨찾기한 식당 중 음식 종류와 예산에 맞는 곳에서 추천합니다.'
-    : '음식 종류와 예산에 맞는 전체 식당에서 추천합니다.';
-
-  $('result').classList.add('hidden');
-  drawWheel();
+// Refresh time-dependent candidate availability without closing expanded restaurant cards.
+function refreshTimeDependentCandidates() {
+  if (loadState !== 'ready' || spinning) return;
+  const before = $('openOnly').checked;
+  const previousCount = $('candidateCount').textContent;
+  updateRecommendationState();
+  if (before !== $('openOnly').checked) { $('result').classList.add('hidden'); drawWheel(); }
+  else if (!wheelSettled && ($('openOnly').checked || previousCount !== $('candidateCount').textContent)) drawWheel();
+}
+restorePreferences();
+updateRecommendationState();
+(async () => {
+  await load();
+  subscribeAuth();
+  await checkAdmin();
+})();
+setInterval(refreshTimeDependentCandidates, 60000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refreshTimeDependentCandidates();
 });
-
-(async()=>{await load();await checkAdmin();if(client){client.auth.onAuthStateChange(()=>{setTimeout(checkAdmin,0)})}})();
-
